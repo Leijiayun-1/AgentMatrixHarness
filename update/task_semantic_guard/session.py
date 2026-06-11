@@ -1,0 +1,253 @@
+from __future__ import annotations
+
+from .decision import DecisionEngine
+from .policies import GuardPolicy
+from .renderer import PromptRenderer
+from .schemas import (
+    ExtractorArtifact,
+    FindingArtifact,
+    PlanArtifact,
+    PromptPatch,
+    RuntimeSignal,
+    TaskSpec,
+    ToolResultEvent,
+    TurnObservation,
+    TurnResult,
+)
+from .services import AuditorService, ExtractorService, FallbackPlanner, NoopAuditor, NoopExtractor, PlannerService
+from .state_store import SemanticStateStore
+
+
+class SemanticGuardSession:
+    """Main framework-neutral API for semantic-state task control."""
+
+    def __init__(
+        self,
+        *,
+        task: TaskSpec,
+        plan: PlanArtifact,
+        extractor: ExtractorService | None = None,
+        auditor: AuditorService | None = None,
+        policy: GuardPolicy | None = None,
+        renderer: PromptRenderer | None = None,
+    ) -> None:
+        self.task = task
+        self.plan = plan
+        self.policy = policy or GuardPolicy()
+        self.store = SemanticStateStore(plan)
+        self.extractor = extractor or NoopExtractor()
+        self.auditor = auditor or NoopAuditor()
+        self.renderer = renderer or PromptRenderer()
+        self.decision_engine = DecisionEngine(self.policy)
+        self.last_prompt_version = -1
+        self.last_prompt_phase: str | None = None
+        self.has_sent_checkpoint = False
+        self._record_initial_env_state()
+
+    @classmethod
+    async def create(
+        cls,
+        task: TaskSpec,
+        *,
+        planner: PlannerService | None = None,
+        extractor: ExtractorService | None = None,
+        auditor: AuditorService | None = None,
+        policy: GuardPolicy | None = None,
+    ) -> "SemanticGuardSession":
+        plan = await (planner or FallbackPlanner()).plan(task)
+        return cls(
+            task=task,
+            plan=plan,
+            extractor=extractor,
+            auditor=auditor,
+            policy=policy,
+        )
+
+    @classmethod
+    def from_plan(
+        cls,
+        *,
+        task: TaskSpec,
+        plan: PlanArtifact,
+        extractor: ExtractorService | None = None,
+        auditor: AuditorService | None = None,
+        policy: GuardPolicy | None = None,
+    ) -> "SemanticGuardSession":
+        return cls(
+            task=task,
+            plan=plan,
+            extractor=extractor,
+            auditor=auditor,
+            policy=policy,
+        )
+
+    def before_turn(self, turn_index: int, *, force_checkpoint: bool = False) -> PromptPatch:
+        self.store.snapshot_turn(turn_index)
+        current_phase, _used, _remaining = self.store.get_phase_for_turn(turn_index)
+        phase_changed = self.last_prompt_phase is not None and current_phase.name != self.last_prompt_phase
+        should_checkpoint = (
+            force_checkpoint
+            or not self.has_sent_checkpoint
+            or self.policy.injection_mode == "checkpoint_every_turn"
+            or self._checkpoint_due(turn_index)
+        )
+        if should_checkpoint:
+            patch = self.renderer.render_checkpoint(self.store, turn_index=turn_index)
+            self.has_sent_checkpoint = True
+        else:
+            patch = self.renderer.render_delta(
+                self.store,
+                turn_index=turn_index,
+                from_version=max(self.last_prompt_version, 0),
+                force_phase=phase_changed,
+            )
+        self.last_prompt_version = patch.to_version
+        self.last_prompt_phase = current_phase.name
+        if patch.text:
+            self.store.clear_pending_prompt_items()
+        return patch
+
+    async def after_turn(self, observation: TurnObservation) -> TurnResult:
+        start_version = self.store.version
+        for signal in observation.runtime_signals:
+            self._record_runtime_signal(signal, turn_index=observation.turn_index)
+
+        if observation.finish_attempt is not None:
+            self._record_finish_attempt(observation.finish_attempt, turn_index=observation.turn_index)
+
+        for index, tool_result in enumerate(observation.tool_results, start=1):
+            self.store.record_evidence(
+                turn=observation.turn_index,
+                source=tool_result.tool_name,
+                kind="tool_result",
+                content=tool_result.content,
+                success=tool_result.success,
+                metadata={**tool_result.metadata, "index": index},
+            )
+
+        disputes = self.store.parse_disputes(observation.assistant_text)
+        dispute_decision = self.decision_engine.handle_disputes(
+            self.store,
+            disputes,
+            turn_index=observation.turn_index,
+        ) if disputes else None
+
+        explicit_updates = self.store.parse_state_update(observation.assistant_text)
+        agent_was_silent = not explicit_updates
+        if explicit_updates:
+            self.store.apply_updates(
+                explicit_updates,
+                written_turn=observation.turn_index,
+                confidence="agent",
+            )
+
+        if self._should_run_extractor(observation.turn_index, agent_was_silent=agent_was_silent):
+            extractor_artifact = await self.extractor.extract(observation, self.store)
+            self._register_extractor_artifact(extractor_artifact, turn_index=observation.turn_index)
+
+        audit_start_version = self.store.version
+        if self._should_run_auditor(observation.turn_index, changed_since=start_version):
+            finding_artifact = await self.auditor.audit(observation, self.store)
+        else:
+            finding_artifact = FindingArtifact()
+
+        decision = self.decision_engine.handle_findings(
+            self.store,
+            finding_artifact,
+            turn_index=observation.turn_index,
+        )
+        if dispute_decision is not None and dispute_decision.action != "none":
+            decision.notes.extend(dispute_decision.notes)
+            if decision.action in {"none", "continue"}:
+                decision.action = dispute_decision.action
+                decision.rollback_turn = dispute_decision.rollback_turn
+
+        delta = self.store.delta_since(start_version)
+        if audit_start_version != self.store.version:
+            delta.to_version = self.store.version
+        return TurnResult(state_delta=delta, decision=decision)
+
+    def export_state_json(self) -> str:
+        return self.store.serialize_persistent_state()
+
+    def _record_initial_env_state(self) -> None:
+        self.store.record_runtime_env_states(
+            {
+                "env.uploaded_files": self.task.uploaded_files,
+                "env.max_turns": self.task.max_turns,
+                "env.task_metadata": self.task.metadata,
+            },
+            written_turn=0,
+            source="runtime",
+            reason="session initialized",
+        )
+
+    def _record_runtime_signal(self, signal: RuntimeSignal, *, turn_index: int) -> None:
+        self.store.record_runtime_env_state(
+            signal.name,
+            signal.value,
+            written_turn=turn_index,
+            source=signal.source,
+            reason=signal.reason,
+        )
+
+    def _record_finish_attempt(self, finish_attempt: dict[str, object], *, turn_index: int) -> None:
+        self.store.record_evidence(
+            turn=turn_index,
+            source="finish_tool",
+            kind="finish_validation",
+            content=str(finish_attempt),
+            success=finish_attempt.get("status") == "validated",
+            metadata=dict(finish_attempt),
+        )
+        self.store.record_runtime_env_states(
+            {
+                "env.finish_status": finish_attempt,
+                "env.finish.reported_paths": finish_attempt.get("reported_paths", []),
+                "env.finish.validated_paths": finish_attempt.get("validated_paths", []),
+                "env.finish.missing_paths": finish_attempt.get("missing_paths", []),
+            },
+            written_turn=turn_index,
+            source="finish_tool",
+            reason="finish validation",
+        )
+
+    def _register_extractor_artifact(self, artifact: ExtractorArtifact, *, turn_index: int) -> None:
+        if not artifact.variables:
+            return
+        self.store.apply_updates(
+            artifact.variables,
+            written_turn=turn_index,
+            confidence="extractor",
+        )
+
+    def _should_run_extractor(self, turn_index: int, *, agent_was_silent: bool) -> bool:
+        freq = self.policy.extractor_frequency
+        if freq == "never":
+            return False
+        if freq == "every_turn":
+            return True
+        if freq == "every_3_turns":
+            return turn_index % 3 == 0
+        if freq == "only_when_agent_silent":
+            return agent_was_silent
+        return False
+
+    def _should_run_auditor(self, turn_index: int, *, changed_since: int) -> bool:
+        freq = self.policy.auditor_frequency
+        if freq == "never":
+            return False
+        if freq == "every_turn":
+            return True
+        if freq == "every_3_turns":
+            return turn_index % 3 == 0
+        if freq == "on_state_change":
+            return self.store.version > changed_since
+        return False
+
+    def _checkpoint_due(self, turn_index: int) -> bool:
+        if self.policy.checkpoint_every_n_turns is None:
+            return False
+        if self.policy.checkpoint_every_n_turns <= 0:
+            return False
+        return turn_index > 1 and turn_index % self.policy.checkpoint_every_n_turns == 0

@@ -1,0 +1,10 @@
+[project]
+name = "task-semantic-guard"
+version = "0.1.0"
+description = "Framework-neutral semantic state and repair controller for long-horizon task agents."
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["task_semantic_guard*"]

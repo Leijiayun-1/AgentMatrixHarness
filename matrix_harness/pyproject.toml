@@ -1,0 +1,33 @@
+[project]
+name = "matrix-harness"
+version = "0.1.0"
+description = "Dataset/framework/semantic-guard matrix experiment harness."
+requires-python = ">=3.12"
+dependencies = [
+  "task-semantic-guard",
+  "httpx",
+  "pyarrow",
+]
+
+[project.optional-dependencies]
+stirrup = [
+  "stirrup",
+]
+grade = [
+  "openai",
+  "pypdf",
+  "openpyxl",
+  "python-docx",
+  "python-pptx",
+]
+langgraph = [
+  "langgraph",
+  "openai",
+]
+openai-agents = [
+  "openai-agents",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["matrix_harness*"]

@@ -1,0 +1,86 @@
+# AgentHarness
+
+This repository contains a pluggable long-horizon agent experiment harness.
+
+It has two main pieces:
+
+- `update/`: the framework-independent `task_semantic_guard` module.
+- `matrix_harness/`: the experiment runner for dataset/framework/guard comparisons.
+
+Supported experiment matrix:
+
+```text
+datasets:   agentifoneday | gdpval
+frameworks: stirrup | langgraph | openai_agents
+guard:      off | semantic
+```
+
+That gives 12 runnable combinations:
+
+```text
+agentifoneday + stirrup       + off/semantic
+agentifoneday + langgraph     + off/semantic
+agentifoneday + openai_agents + off/semantic
+gdpval        + stirrup       + off/semantic
+gdpval        + langgraph     + off/semantic
+gdpval        + openai_agents + off/semantic
+```
+
+## Setup
+
+Create a local `.env` from the template:
+
+```bash
+cp .env.example .env
+```
+
+Then edit `.env` with your own API key. Do not commit `.env`.
+
+Install the local packages:
+
+```bash
+pip install -e update
+pip install -e "matrix_harness[stirrup,langgraph,openai-agents]"
+```
+
+## Datasets
+
+Datasets are not committed to this repository. Download them separately and pass their paths with:
+
+```bash
+--agentifoneday-dir /path/to/AgentIF-OneDay
+--gdpval-dir /path/to/gdpval
+```
+
+The local development layout used while building this project was:
+
+```text
+AgentHarness/
+  AgentIF-OneDay/
+  gdpval/
+  update/
+  matrix_harness/
+```
+
+## Run A Smoke Matrix
+
+```bash
+PYTHONPATH=update:matrix_harness python -m matrix_harness sweep \
+  --datasets agentifoneday,gdpval \
+  --frameworks stirrup,langgraph,openai_agents \
+  --guards off,semantic \
+  --agentifoneday-dir /path/to/AgentIF-OneDay \
+  --gdpval-dir /path/to/gdpval \
+  --max-tasks 1 \
+  --local \
+  --output-dir matrix_outputs/full_matrix_smoke
+```
+
+See `matrix_harness/README.md` for detailed commands and output structure.
+
+## Notes
+
+- `semantic` mode uses `update/task_semantic_guard` as a pluggable module.
+- `off` mode is the baseline without the semantic guard.
+- `langgraph` and `openai_agents` currently require `--local`.
+- Generated outputs are ignored by git.

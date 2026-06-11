@@ -1,0 +1,31 @@
+.env
+.env.*
+!.env.example
+
+.DS_Store
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local datasets. Download them separately and pass paths via CLI.
+AgentIF-OneDay/
+gdpval/
+
+# Experiment outputs and generated artifacts.
+matrix_outputs/
+agentifoneday_stirrup_outputs/
+gdpval_stirrup_outputs/
+
+# Local notebooks / temporary workspaces.
+.ipynb_checkpoints/
+tmp/
+temp/
