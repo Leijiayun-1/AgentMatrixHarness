@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from matrix_harness.core.contracts import RunConfig, TaskPackage, TokenUsageSummary
+from matrix_harness.core.prompting import EXECUTION_WORKSPACE_PATH_REQUIREMENTS, WEB_ACCESS_REQUIREMENTS
 
 LOGGER = logging.getLogger(__name__)
 
@@ -55,10 +56,12 @@ def build_system_prompt(task: TaskPackage, *, framework_name: str, workspace_dir
         f"Input attachments:\n{attachments}\n\n"
         "Operational rules:\n"
         "- Create or modify files only inside the task workspace.\n"
+        "- Use relative paths in tool calls; commands already run from the task workspace.\n"
         f"- The final deliverable should use {expected} when that is applicable.\n"
         "- Do not submit input/reference files, scratch scripts, caches, or temporary analysis as final deliverables.\n"
         "- Before finishing, briefly verify that every requested file exists.\n"
         "- When the final deliverable exists, call finish with the relative file path(s).\n"
+        f"\n{EXECUTION_WORKSPACE_PATH_REQUIREMENTS}\n\n{WEB_ACCESS_REQUIREMENTS}\n"
     )
 
 
@@ -175,7 +178,8 @@ def finish_task(
     task_output_dir: Path,
 ) -> ToolExecutionResult:
     state = FinishState(called=True, reason=reason or "Finished.")
-    for raw_path in paths or []:
+    reported_paths = [str(path) for path in paths or []]
+    for raw_path in reported_paths:
         source = _resolve_workspace_path(raw_path, workspace_dir)
         if source is None or not source.is_file():
             state.missing_files.append(str(raw_path))
@@ -184,19 +188,76 @@ def finish_task(
         if source.resolve() != destination.resolve():
             shutil.copy2(source, destination)
         state.saved_files.append(destination.name)
-    payload = {
-        "finished": state.success,
-        "reason": state.reason,
-        "saved_files": state.saved_files,
-        "missing_files": state.missing_files,
-    }
+    payload = normalize_finish_payload(
+        {
+            "status": "validated" if state.success else "failed",
+            "reason": state.reason,
+            "reported_paths": reported_paths,
+            "validated_paths": state.saved_files,
+            "missing_paths": state.missing_files,
+        }
+    )
     return ToolExecutionResult(
         tool_name="finish",
         content=json.dumps(payload, ensure_ascii=False),
         success=state.success,
-        metadata=payload,
+        metadata=payload or {},
         finish_attempt=payload,
     )
+
+
+def _string_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple, set)):
+        return [str(item) for item in value]
+    return [str(value)]
+
+
+def normalize_finish_payload(payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    if payload is None:
+        return None
+    normalized = dict(payload)
+    validated_paths = _string_list(
+        normalized.get("validated_paths")
+        if "validated_paths" in normalized
+        else normalized.get("saved_files")
+    )
+    missing_paths = _string_list(
+        normalized.get("missing_paths")
+        if "missing_paths" in normalized
+        else normalized.get("missing_files")
+    )
+    reported_paths = _string_list(
+        normalized.get("reported_paths")
+        if "reported_paths" in normalized
+        else normalized.get("paths")
+    )
+    if not reported_paths:
+        reported_paths = validated_paths + missing_paths
+    status = str(normalized.get("status") or "").lower()
+    if not status:
+        if normalized.get("finished") is True or validated_paths:
+            status = "validated"
+        elif normalized.get("finished") is False or missing_paths:
+            status = "failed"
+        else:
+            status = "unknown"
+    finished = status == "validated" or normalized.get("finished") is True
+    normalized.update(
+        {
+            "status": status,
+            "reported_paths": reported_paths,
+            "validated_paths": validated_paths,
+            "missing_paths": missing_paths,
+            "finished": finished,
+            "saved_files": validated_paths,
+            "missing_files": missing_paths,
+        }
+    )
+    return normalized
 
 
 async def execute_tool(

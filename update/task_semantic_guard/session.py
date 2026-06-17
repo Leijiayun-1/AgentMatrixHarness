@@ -192,25 +192,75 @@ class SemanticGuardSession:
         )
 
     def _record_finish_attempt(self, finish_attempt: dict[str, object], *, turn_index: int) -> None:
+        normalized = self._normalize_finish_attempt(finish_attempt)
         self.store.record_evidence(
             turn=turn_index,
             source="finish_tool",
             kind="finish_validation",
-            content=str(finish_attempt),
-            success=finish_attempt.get("status") == "validated",
-            metadata=dict(finish_attempt),
+            content=str(normalized),
+            success=normalized.get("status") == "validated",
+            metadata=dict(normalized),
         )
         self.store.record_runtime_env_states(
             {
-                "env.finish_status": finish_attempt,
-                "env.finish.reported_paths": finish_attempt.get("reported_paths", []),
-                "env.finish.validated_paths": finish_attempt.get("validated_paths", []),
-                "env.finish.missing_paths": finish_attempt.get("missing_paths", []),
+                "env.finish_status": normalized,
+                "env.finish.reported_paths": normalized.get("reported_paths", []),
+                "env.finish.validated_paths": normalized.get("validated_paths", []),
+                "env.finish.missing_paths": normalized.get("missing_paths", []),
             },
             written_turn=turn_index,
             source="finish_tool",
             reason="finish validation",
         )
+
+    def _normalize_finish_attempt(self, finish_attempt: dict[str, object]) -> dict[str, object]:
+        normalized = dict(finish_attempt)
+        validated_paths = self._string_list(
+            normalized.get("validated_paths")
+            if "validated_paths" in normalized
+            else normalized.get("saved_files")
+        )
+        missing_paths = self._string_list(
+            normalized.get("missing_paths")
+            if "missing_paths" in normalized
+            else normalized.get("missing_files")
+        )
+        reported_paths = self._string_list(
+            normalized.get("reported_paths")
+            if "reported_paths" in normalized
+            else normalized.get("paths")
+        )
+        if not reported_paths:
+            reported_paths = validated_paths + missing_paths
+        status = str(normalized.get("status") or "").lower()
+        if not status:
+            if normalized.get("finished") is True or validated_paths:
+                status = "validated"
+            elif normalized.get("finished") is False or missing_paths:
+                status = "failed"
+            else:
+                status = "unknown"
+        normalized.update(
+            {
+                "status": status,
+                "reported_paths": reported_paths,
+                "validated_paths": validated_paths,
+                "missing_paths": missing_paths,
+                "finished": status == "validated" or normalized.get("finished") is True,
+                "saved_files": validated_paths,
+                "missing_files": missing_paths,
+            }
+        )
+        return normalized
+
+    def _string_list(self, value: object) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, (list, tuple, set)):
+            return [str(item) for item in value]
+        return [str(value)]
 
     def _register_extractor_artifact(self, artifact: ExtractorArtifact, *, turn_index: int) -> None:
         if not artifact.variables:

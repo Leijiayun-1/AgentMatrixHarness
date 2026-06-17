@@ -198,6 +198,127 @@ class SemanticGuardTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(progress.status, "satisfied")
 
+    async def test_legacy_finish_payload_is_normalized_for_path_validation(self) -> None:
+        session = SemanticGuardSession.from_plan(
+            task=TaskSpec(description="Create a report.", max_turns=4),
+            plan=_plan(),
+            policy=GuardPolicy(extractor_frequency="never", auditor_frequency="never"),
+        )
+
+        await session.after_turn(
+            TurnObservation(
+                turn_index=1,
+                assistant_text=(
+                    "<state_update>"
+                    '<variable name="saved_report_path" value="final_report.xlsx" '
+                    'category="intermediate_result" source="agent"/>'
+                    "</state_update>"
+                ),
+                finish_attempt={
+                    "finished": True,
+                    "reason": "Done.",
+                    "saved_files": ["final_report.xlsx"],
+                    "missing_files": [],
+                },
+            )
+        )
+
+        progress = session.store.planned_variables["execution"]["final_deliverable_path"]
+        self.assertEqual(progress.status, "satisfied")
+        self.assertIn("validated_paths", session.store.state_dict["env.finish_status"].value)
+        self.assertEqual(session.store._env_path_list("env.finish.validated_paths"), ["final_report.xlsx"])
+
+    async def test_repair_counter_survives_pending_prompt_clear(self) -> None:
+        finding = Finding(
+            finding_id="f1",
+            rule_id="rule_currency",
+            severity="hard",
+            problem_type="invalid_calculation",
+            expected="Final cost must be calculated in INR.",
+            actual="total_cost was calculated in USD.",
+            why_it_is_wrong="The task requires INR.",
+            repair_instruction="Recompute total_cost.",
+            affected_variables=["total_cost"],
+            resolution_strategy="targeted_repair",
+        )
+        session = SemanticGuardSession.from_plan(
+            task=TaskSpec(description="Create a report.", max_turns=4),
+            plan=_plan(),
+            auditor=StaticAuditor(FindingArtifact(findings=[finding])),
+            policy=GuardPolicy(extractor_frequency="never", auditor_frequency="every_turn"),
+        )
+        session.before_turn(1)
+        await session.after_turn(
+            TurnObservation(
+                turn_index=1,
+                assistant_text=(
+                    "<state_update>"
+                    '<variable name="total_cost" value="USD 1000" category="intermediate_result" source="agent"/>'
+                    "</state_update>"
+                ),
+            )
+        )
+
+        self.assertEqual(session.store.repair_request_count, 1)
+        self.assertEqual(len(session.store.pending_repairs), 1)
+        session.before_turn(2)
+        self.assertEqual(session.store.repair_request_count, 1)
+        self.assertEqual(len(session.store.pending_repairs), 0)
+
+    async def test_rollback_counters_are_cumulative_and_persisted(self) -> None:
+        success_finding = Finding(
+            finding_id="f1",
+            rule_id="rule_currency",
+            severity="hard",
+            problem_type="invalid_calculation",
+            expected="Use INR.",
+            actual="Used USD.",
+            why_it_is_wrong="Currency mismatch.",
+            repair_instruction="Rollback and recompute.",
+            rollback_turn=1,
+            resolution_strategy="rollback",
+        )
+        session = SemanticGuardSession.from_plan(
+            task=TaskSpec(description="Create a report.", max_turns=4),
+            plan=_plan(),
+            auditor=StaticAuditor(FindingArtifact(findings=[success_finding])),
+            policy=GuardPolicy(extractor_frequency="never", auditor_frequency="every_turn"),
+        )
+        session.before_turn(1)
+        await session.after_turn(TurnObservation(turn_index=1, assistant_text=""))
+        self.assertEqual(session.store.rollback_event_count, 1)
+        self.assertEqual(session.store.rollback_failed_count, 0)
+
+        failed_finding = Finding(
+            finding_id="f2",
+            rule_id="rule_currency",
+            severity="hard",
+            problem_type="invalid_calculation",
+            expected="Use INR.",
+            actual="Used USD.",
+            why_it_is_wrong="Currency mismatch.",
+            repair_instruction="Rollback and recompute.",
+            rollback_turn=99,
+            resolution_strategy="rollback",
+        )
+        failed_session = SemanticGuardSession.from_plan(
+            task=TaskSpec(description="Create a report.", max_turns=4),
+            plan=_plan(),
+            auditor=StaticAuditor(FindingArtifact(findings=[failed_finding])),
+            policy=GuardPolicy(extractor_frequency="never", auditor_frequency="every_turn"),
+        )
+        await failed_session.after_turn(TurnObservation(turn_index=1, assistant_text=""))
+        self.assertEqual(failed_session.store.rollback_event_count, 0)
+        self.assertEqual(failed_session.store.rollback_failed_count, 1)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "state.json"
+            save_store(failed_session.store, path)
+            restored = load_store(path)
+
+        self.assertEqual(restored.repair_request_count, failed_session.store.repair_request_count)
+        self.assertEqual(restored.rollback_failed_count, 1)
+
     async def test_store_persistence_roundtrip(self) -> None:
         store = SemanticStateStore(_plan())
         store.apply_updates(

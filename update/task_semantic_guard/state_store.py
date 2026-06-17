@@ -54,6 +54,10 @@ class SemanticStateStore:
         self.pending_auto_corrections: dict[str, int] = {}
         self.rule_retry_counter: dict[str, int] = {}
         self.unresolvable_rules: set[str] = set()
+        self.repair_request_count = 0
+        self.rollback_event_count = 0
+        self.rollback_failed_count = 0
+        self.circuit_breaker_count = 0
         self.phase_warning_emitted: set[tuple[str, int]] = set()
 
     @classmethod
@@ -379,6 +383,7 @@ class SemanticStateStore:
         )
 
     def add_repair_request(self, repair: RepairRequest) -> None:
+        self.repair_request_count += 1
         self.pending_repairs.append(repair)
         self.pending_notices.append(
             f'<repair_request repair_id="{self._escape_attr(repair.repair_id)}" '
@@ -388,6 +393,15 @@ class SemanticStateStore:
     def clear_pending_prompt_items(self) -> None:
         self.pending_repairs.clear()
         self.pending_notices.clear()
+
+    def record_rollback_event(self, *, failed: bool = False) -> None:
+        if failed:
+            self.rollback_failed_count += 1
+        else:
+            self.rollback_event_count += 1
+
+    def record_circuit_breaker_event(self) -> None:
+        self.circuit_breaker_count += 1
 
     def mark_variables_stale(self, names: list[str], *, turn: int, reason: str) -> list[str]:
         stale_names: list[str] = []
@@ -459,6 +473,10 @@ class SemanticStateStore:
             "mutation_log": [asdict(mutation) for mutation in self.mutation_log],
             "rule_retry_counter": self.rule_retry_counter,
             "unresolvable_rules": sorted(self.unresolvable_rules),
+            "repair_request_count": self.repair_request_count,
+            "rollback_event_count": self.rollback_event_count,
+            "rollback_failed_count": self.rollback_failed_count,
+            "circuit_breaker_count": self.circuit_breaker_count,
             "pending_notices": self.pending_notices,
             "pending_repairs": [asdict(repair) for repair in self.pending_repairs],
         }

@@ -16,14 +16,23 @@ __pycache__/
 .coverage
 htmlcov/
 
-# Local datasets. Download them separately and pass paths via CLI.
+# Local source checkouts. Use installed framework packages instead.
+src/
+
+# Local datasets/tools. Keep only evals/README.md tracked if needed.
 AgentIF-OneDay/
 gdpval/
+evals/dataset/
+evals/tool/
 
 # Experiment outputs and generated artifacts.
 matrix_outputs/
+logs/
+test_output/
+eval_run.log
 agentifoneday_stirrup_outputs/
 gdpval_stirrup_outputs/
+gdpval_outputs/
 
 # Local notebooks / temporary workspaces.
 .ipynb_checkpoints/

@@ -62,7 +62,7 @@ if patch.text:
 1. 把框架自己的消息、工具结果、文件扫描、finish 校验结果转换成 `TurnObservation`。
 2. 把 `before_turn()` 返回的 `PromptPatch.text` 注入到下一轮模型输入。
 
-因此 LangGraph、OpenAI Agents、Stirrup 或其他自研 agent loop 都可以接入同一个核心模块。
+因此 LangGraph、OpenAI Agents、Stirrup 或其他自研 agent loop 都可以接入同一个核心模块。当前 matrix harness 的 semantic 模式会传入 `LLMPlanner`、`LLMExtractor` 和 `LLMAuditor`：任务开始前生成语义计划，每轮后自动抽取稳定状态并审计规则/状态矛盾。matrix harness 为这些 guard helper 提供独立的 `--guard-model` / `--guard-api-key` / `--guard-base-url` 配置，默认可与主 agent 一样指向 DeepSeek V4。
 
 ## 状态更新协议
 
