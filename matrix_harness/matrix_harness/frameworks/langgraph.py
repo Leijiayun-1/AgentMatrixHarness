@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, TypedDict, cast
 
 from matrix_harness.core.contracts import RunConfig, RunResult, TaskPackage, TokenUsageSummary
 from matrix_harness.core.files import collect_output_files
@@ -18,6 +18,7 @@ from .shared_runtime import (
     content_to_text,
     execute_tool,
     make_agent_name,
+    normalize_finish_payload,
     openai_tool_schemas,
     parse_tool_arguments,
     prepare_workspace,
@@ -58,7 +59,14 @@ class LangGraphAdapter:
         agent_name = make_agent_name(config, self.name)
         workspace_dir = prepare_workspace(task, task_output_dir, framework_name=self.name)
         guard = (
-            await SemanticGuardController.create(task, max_turns=config.max_turns)
+            await SemanticGuardController.create(
+                task,
+                max_turns=config.max_turns,
+                model=config.guard_model,
+                api_key=config.guard_api_key,
+                base_url=config.guard_base_url,
+                max_output_tokens=config.guard_max_output_tokens,
+            )
             if config.guard == "semantic"
             else NoopGuardController()
         )
@@ -158,11 +166,11 @@ class LangGraphAdapter:
                     }
                 )
                 if result.finish_attempt:
-                    finish_attempt = result.finish_attempt
-                    if finish_attempt.get("finished"):
+                    finish_attempt = normalize_finish_payload(result.finish_attempt)
+                    if finish_attempt and finish_attempt.get("status") == "validated":
                         done = True
                         reason = str(finish_attempt.get("reason") or "Finished.")
-                        saved_files = [str(path) for path in finish_attempt.get("saved_files", [])]
+                        saved_files = [str(path) for path in finish_attempt.get("validated_paths", [])]
                         break
 
             await guard.after_turn(
@@ -224,7 +232,10 @@ class LangGraphAdapter:
         }
 
         try:
-            final_state = await app.ainvoke(initial_state, config={"recursion_limit": config.max_turns + 5})
+            final_state = cast(
+                LangGraphState,
+                await app.ainvoke(initial_state, config={"recursion_limit": config.max_turns + 5}),
+            )
             if not final_state.get("done"):
                 recovered = recover_candidate_output_files(workspace_dir, task, task_output_dir)
                 if recovered:
@@ -254,7 +265,6 @@ class LangGraphAdapter:
                 output_files=output_files,
                 attachment_filenames=output_files,
                 token_usage=_usage_from_state(final_state),
-                num_turns=int(final_state.get("turn", 0)),
                 guard_metrics=guard.metrics(),
             )
         except Exception as exc:

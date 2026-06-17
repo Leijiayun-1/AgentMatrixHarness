@@ -63,7 +63,15 @@ class RunConfig:
     use_local: bool = False
     max_turns: int = 30
     max_output_tokens: int | None = None
+    guard_model: str = "deepseek-v4-pro"
+    guard_api_key: str | None = None
+    guard_base_url: str | None = "https://api.deepseek.com"
+    guard_max_output_tokens: int | None = None
     agent_name_prefix: str = "Matrix"
+    http_proxy: str | None = None
+    https_proxy: str | None = None
+    brave_api_key: str | None = None
+    serper_api_key: str | None = None
 
 
 @dataclass
@@ -79,7 +87,6 @@ class RunResult:
     output_files: list[str] = field(default_factory=list)
     attachment_filenames: list[str] = field(default_factory=list)
     token_usage: TokenUsageSummary = field(default_factory=TokenUsageSummary)
-    num_turns: int = 0
     score: float | None = None
     max_score: float | None = None
     guard_metrics: GuardMetrics | None = None

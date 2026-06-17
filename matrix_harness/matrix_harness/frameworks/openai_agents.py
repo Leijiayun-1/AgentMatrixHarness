@@ -18,6 +18,7 @@ from .shared_runtime import (
     execute_code,
     finish_task,
     make_agent_name,
+    normalize_finish_payload,
     prepare_workspace,
     recover_candidate_output_files,
     write_jsonl,
@@ -47,7 +48,14 @@ class OpenAIAgentsAdapter:
         agent_name = make_agent_name(config, self.name)
         workspace_dir = prepare_workspace(task, task_output_dir, framework_name=self.name)
         guard = (
-            await SemanticGuardController.create(task, max_turns=config.max_turns)
+            await SemanticGuardController.create(
+                task,
+                max_turns=config.max_turns,
+                model=config.guard_model,
+                api_key=config.guard_api_key,
+                base_url=config.guard_base_url,
+                max_output_tokens=config.guard_max_output_tokens,
+            )
             if config.guard == "semantic"
             else NoopGuardController()
         )
@@ -113,13 +121,14 @@ class OpenAIAgentsAdapter:
                 )
                 guard.save(task_output_dir)
 
-            async def on_tool_end(self, context: Any, agent: Any, tool: Any, result: str) -> None:
+            async def on_tool_end(self, context: Any, agent: Any, tool: Any, result: object) -> None:
                 tool_name = str(getattr(tool, "name", "") or getattr(context, "tool_name", "") or "unknown_tool")
-                finish_attempt = _parse_finish_payload(result) if tool_name == "finish" else None
-                if finish_attempt and finish_attempt.get("finished"):
+                result_text = content_to_text(result)
+                finish_attempt = _parse_finish_payload(result_text) if tool_name == "finish" else None
+                if finish_attempt and finish_attempt.get("status") == "validated":
                     hook_state.finished = True
                     hook_state.reason = str(finish_attempt.get("reason") or "Finished.")
-                    hook_state.saved_files = [str(path) for path in finish_attempt.get("saved_files", [])]
+                    hook_state.saved_files = [str(path) for path in finish_attempt.get("validated_paths", [])]
                 hook_state.trajectory.append(
                     {
                         "turn": hook_state.turn,
@@ -127,8 +136,8 @@ class OpenAIAgentsAdapter:
                         "tool_name": tool_name,
                         "tool_call_id": getattr(context, "tool_call_id", None),
                         "arguments": getattr(context, "tool_arguments", None),
-                        "content": result,
-                        "success": not result.lower().startswith("unknown tool"),
+                        "content": result_text,
+                        "success": not result_text.lower().startswith("unknown tool"),
                     }
                 )
                 await guard.after_turn(
@@ -137,7 +146,7 @@ class OpenAIAgentsAdapter:
                     tool_results=[
                         {
                             "tool_name": tool_name,
-                            "content": result,
+                            "content": result_text,
                             "success": finish_attempt.get("finished") if finish_attempt else None,
                             "metadata": {
                                 "tool_call_id": getattr(context, "tool_call_id", None),
@@ -237,7 +246,6 @@ class OpenAIAgentsAdapter:
             output_files=output_files,
             attachment_filenames=output_files,
             token_usage=hook_state.token_usage,
-            num_turns=hook_state.turn,
             guard_metrics=guard.metrics(),
         )
 
@@ -291,7 +299,6 @@ async def _failed_result(
         attachment_filenames=output_files,
         token_usage=hook_state.token_usage,
         guard_metrics=guard.metrics(),
-        num_turns=hook_state.turn,
         error=str(error),
     )
 
@@ -316,7 +323,7 @@ def _runtime_signals(task_output_dir: Path, workspace_dir: Path) -> list[dict[st
 def _parse_finish_payload(text: str) -> dict[str, Any] | None:
     try:
         parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else None
+        return normalize_finish_payload(parsed) if isinstance(parsed, dict) else None
     except json.JSONDecodeError:
         return None
 

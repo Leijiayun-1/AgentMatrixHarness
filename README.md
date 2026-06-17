@@ -48,16 +48,17 @@ pip install -e "matrix_harness[stirrup,langgraph,openai-agents]"
 Datasets are not committed to this repository. Download them separately and pass their paths with:
 
 ```bash
---agentifoneday-dir /path/to/AgentIF-OneDay
---gdpval-dir /path/to/gdpval
+--agentifoneday-dir /home/leijiayun/Stirrup/evals/dataset/agentif_oneday
+--gdpval-dir /home/leijiayun/Stirrup/evals/dataset/gdpval
 ```
 
 The local development layout used while building this project was:
 
 ```text
-AgentHarness/
-  AgentIF-OneDay/
-  gdpval/
+Stirrup/
+  evals/
+    agentif_oneday/
+    gdpval/
   update/
   matrix_harness/
 ```
@@ -69,8 +70,8 @@ PYTHONPATH=update:matrix_harness python -m matrix_harness sweep \
   --datasets agentifoneday,gdpval \
   --frameworks stirrup,langgraph,openai_agents \
   --guards off,semantic \
-  --agentifoneday-dir /path/to/AgentIF-OneDay \
-  --gdpval-dir /path/to/gdpval \
+  --agentifoneday-dir /home/leijiayun/Stirrup/evals/dataset/agentif_oneday \
+  --gdpval-dir /home/leijiayun/Stirrup/evals/dataset/gdpval \
   --max-tasks 1 \
   --local \
   --output-dir matrix_outputs/full_matrix_smoke
@@ -80,7 +81,7 @@ See `matrix_harness/README.md` for detailed commands and output structure.
 
 ## Notes
 
-- `semantic` mode uses `update/task_semantic_guard` as a pluggable module.
+- `semantic` mode uses `update/task_semantic_guard` as a pluggable module. It runs an LLM planner before the task, then LLM extractor/auditor helpers after turns. The main agent LLM uses `--model/--api-key/--base-url`; guard helpers use the separate `--guard-model/--guard-api-key/--guard-base-url` interface, defaulting to DeepSeek V4 settings.
 - `off` mode is the baseline without the semantic guard.
 - `langgraph` and `openai_agents` currently require `--local`.
 - Generated outputs are ignored by git.

@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from matrix_harness.core.contracts import GuardMetrics, TaskPackage
+from matrix_harness.guard.structured_llm import OpenAIJSONStructuredLLM
 
 
 class GuardController:
@@ -32,6 +33,17 @@ class NoopGuardController(GuardController):
     pass
 
 
+def _safe_task_metadata(task: TaskPackage) -> dict[str, Any]:
+    metadata: dict[str, Any] = {
+        "task_id": task.task_id,
+        "dataset": task.dataset,
+    }
+    for key in ("question_id", "title", "attachment_filenames", "sector", "occupation"):
+        if key in task.metadata:
+            metadata[key] = task.metadata[key]
+    return metadata
+
+
 class SemanticGuardController(GuardController):
     def __init__(self, session: Any) -> None:
         self.session = session
@@ -39,18 +51,36 @@ class SemanticGuardController(GuardController):
         self.delta_patches = 0
 
     @classmethod
-    async def create(cls, task: TaskPackage, *, max_turns: int) -> "SemanticGuardController":
-        from task_semantic_guard import GuardPolicy, SemanticGuardSession, TaskSpec
+    async def create(
+        cls,
+        task: TaskPackage,
+        *,
+        max_turns: int,
+        model: str,
+        api_key: str | None,
+        base_url: str | None,
+        max_output_tokens: int | None,
+    ) -> "SemanticGuardController":
+        from task_semantic_guard import GuardPolicy, LLMAuditor, LLMExtractor, LLMPlanner, SemanticGuardSession, TaskSpec
 
+        llm = OpenAIJSONStructuredLLM(
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            max_output_tokens=max_output_tokens,
+        )
         session = await SemanticGuardSession.create(
             TaskSpec(
                 description=task.prompt,
                 uploaded_files=task.uploaded_file_names,
                 max_turns=max_turns,
-                metadata={"task_id": task.task_id, "dataset": task.dataset, **task.metadata},
+                metadata=_safe_task_metadata(task),
             ),
+            planner=LLMPlanner(llm),
+            extractor=LLMExtractor(llm),
+            auditor=LLMAuditor(llm),
             policy=GuardPolicy(
-                extractor_frequency="only_when_agent_silent",
+                extractor_frequency="every_turn",
                 auditor_frequency="on_state_change",
                 injection_mode="delta",
                 checkpoint_every_n_turns=8,
@@ -118,10 +148,10 @@ class SemanticGuardController(GuardController):
             planned_total=len(progress_items),
             planned_satisfied=sum(1 for progress in progress_items if progress.status == "satisfied"),
             evidence_records=len(self.session.store.evidence_ledger),
-            repair_requests=len(self.session.store.pending_repairs),
+            repair_requests=self.session.store.repair_request_count,
             stale_events=sum(1 for mutation in mutations if mutation.kind == "stale"),
-            rollback_events=sum(1 for notice in self.session.store.pending_notices if "state_rollback" in notice),
-            circuit_breaker_events=len(self.session.store.unresolvable_rules),
+            rollback_events=self.session.store.rollback_event_count,
+            circuit_breaker_events=self.session.store.circuit_breaker_count,
             checkpoint_patches=self.checkpoint_patches,
             delta_patches=self.delta_patches,
         )

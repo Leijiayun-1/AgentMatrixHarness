@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import json
 import logging
+from html import escape
 from pathlib import Path
 from typing import Any
 
 from matrix_harness.core.contracts import RunConfig, RunResult, TaskPackage, TokenUsageSummary
 from matrix_harness.core.files import collect_output_files
 from matrix_harness.guard import NoopGuardController, SemanticGuardController
+
+from .shared_runtime import normalize_finish_payload
 
 LOGGER = logging.getLogger(__name__)
 
@@ -59,7 +62,6 @@ class StirrupAdapter:
                 output_files=output_files,
                 attachment_filenames=output_files,
                 token_usage=_sum_token_usage(metadata.get("token_usage", [])),
-                num_turns=len(history or []),
             )
         except Exception as exc:
             LOGGER.exception("Stirrup baseline failed for task %s", task.task_id)
@@ -81,7 +83,14 @@ class StirrupAdapter:
     async def _run_guarded(self, task: TaskPackage, config: RunConfig, task_output_dir: Path) -> RunResult:
         _client, agent = _build_stirrup_agent(config)
         _require_controlled_step_api(agent)
-        guard = await SemanticGuardController.create(task, max_turns=config.max_turns)
+        guard = await SemanticGuardController.create(
+            task,
+            max_turns=config.max_turns,
+            model=config.guard_model,
+            api_key=config.guard_api_key,
+            base_url=config.guard_base_url,
+            max_output_tokens=config.guard_max_output_tokens,
+        )
         recovered_output_files: list[str] = []
         trajectory_records: list[dict[str, Any]] = []
         token_usage = TokenUsageSummary()
@@ -186,7 +195,6 @@ class StirrupAdapter:
                 output_files=output_files,
                 attachment_filenames=output_files,
                 token_usage=token_usage,
-                num_turns=turns_run,
                 guard_metrics=guard.metrics(),
             )
         except Exception as exc:
@@ -220,7 +228,6 @@ def _build_stirrup_agent(config: RunConfig) -> tuple[Any, Any]:
         from stirrup.clients.chat_completions_client import ChatCompletionsClient
         from stirrup.core.agent import Agent
         from stirrup.tools.finish import SIMPLE_FINISH_TOOL
-        from stirrup.tools.web import WebToolProvider
     except ImportError as exc:
         raise ImportError("Stirrup is not installed. Install Stirrup before running this adapter.") from exc
 
@@ -236,7 +243,7 @@ def _build_stirrup_agent(config: RunConfig) -> tuple[Any, Any]:
     agent = Agent(
         client=client,
         name=f"{config.agent_name_prefix}-{config.dataset}-{config.framework}-{config.guard}",
-        tools=[exec_provider, WebToolProvider()],
+        tools=[exec_provider, _build_web_provider(config)],
         finish_tool=SIMPLE_FINISH_TOOL,
     )
     return client, agent
@@ -250,6 +257,260 @@ def _build_exec_provider(config: RunConfig) -> Any:
     from stirrup.tools.code_backends.docker import DockerCodeExecToolProvider
 
     return DockerCodeExecToolProvider.from_image(config.docker_image)
+
+
+def _stirrup_tool_provider_base() -> Any:
+    from stirrup.core.models import ToolProvider
+
+    return ToolProvider
+
+
+def _build_web_provider(config: RunConfig) -> Any:
+    if config.http_proxy or config.https_proxy or config.brave_api_key or config.serper_api_key:
+        return MatrixWebToolProvider(
+            http_proxy=config.http_proxy,
+            https_proxy=config.https_proxy,
+            brave_api_key=config.brave_api_key,
+            serper_api_key=config.serper_api_key,
+        )
+
+    from stirrup.tools.web import WebToolProvider
+
+    return WebToolProvider(brave_api_key=config.brave_api_key)
+
+
+class MatrixWebToolProvider(_stirrup_tool_provider_base()):
+    def __init__(
+        self,
+        *,
+        http_proxy: str | None,
+        https_proxy: str | None,
+        brave_api_key: str | None,
+        serper_api_key: str | None,
+        timeout: float = 180,
+    ) -> None:
+        self._http_proxy = http_proxy
+        self._https_proxy = https_proxy
+        self._brave_api_key = brave_api_key
+        self._serper_api_key = serper_api_key
+        self._timeout = timeout
+        self._client: Any = None
+
+    async def __aenter__(self) -> list[Any]:
+        import httpx
+        from stirrup.tools.web import _get_fetch_web_page_tool
+
+        self._client = httpx.AsyncClient(
+            timeout=self._timeout,
+            follow_redirects=True,
+            **_httpx_proxy_kwargs(self._http_proxy, self._https_proxy),
+        )
+        await self._client.__aenter__()
+        tools: list[Any] = [_get_fetch_web_page_tool(self._client)]
+        if self._serper_api_key:
+            tools.append(_get_matrix_serper_search_tool(self._serper_api_key, self._client))
+        elif self._brave_api_key:
+            tools.append(_get_matrix_brave_search_tool(self._brave_api_key, self._client))
+        return tools
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._client is not None:
+            await self._client.__aexit__(exc_type, exc_val, exc_tb)
+            self._client = None
+
+
+
+
+def _get_matrix_serper_search_tool(serper_api_key: str, client: Any) -> Any:
+    from stirrup.core.models import Tool, ToolResult
+    from stirrup.tools.web import MAX_LENGTH_WEB_SEARCH_RESULTS, WebSearchMetadata, WebSearchParams
+    from stirrup.utils.text import truncate_msg
+
+    async def executor(params: Any) -> Any:
+        query = str(getattr(params, "query", "") or "").strip()
+        request_body = {"q": query, "num": 5}
+        try:
+            response = await client.post(
+                "https://google.serper.dev/search",
+                headers={
+                    "X-API-KEY": serper_api_key,
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                json=request_body,
+            )
+            response.raise_for_status()
+            data = response.json()
+        except Exception as exc:
+            return ToolResult(
+                content=_format_serper_search_error(exc, query=query, request_body=request_body),
+                success=False,
+                metadata=WebSearchMetadata(pages_returned=0, retry_idle_for=0.0),
+            )
+
+        results = data.get("organic", []) if isinstance(data, dict) else []
+        results_xml = (
+            "<results>\n"
+            + "\n".join(
+                (
+                    "<result>"
+                    f"\n<title>{escape(str(result.get('title', '') or ''))}</title>"
+                    f"\n<url>{escape(str(result.get('link', '') or result.get('url', '') or ''))}</url>"
+                    f"\n<description>{escape(str(result.get('snippet', '') or result.get('description', '') or ''))}</description>"
+                    "\n</result>"
+                )
+                for result in results
+                if isinstance(result, dict)
+            )
+            + "\n</results>"
+        )
+        return ToolResult(
+            content=truncate_msg(results_xml, MAX_LENGTH_WEB_SEARCH_RESULTS),
+            metadata=WebSearchMetadata(pages_returned=len(results), retry_idle_for=0.0),
+        )
+
+    return Tool(
+        name="web_search",
+        description=(
+            "Search the web using Serper Google Search API. Returns top 5 organic results "
+            "with title, URL, and description as XML. On API errors, returns diagnostic "
+            "status and response body."
+        ),
+        parameters=WebSearchParams,
+        executor=executor,
+    )
+
+
+def _format_serper_search_error(exc: Exception, *, query: str, request_body: dict[str, Any]) -> str:
+    import httpx
+    from stirrup.utils.text import truncate_msg
+
+    status_code = ""
+    response_body = ""
+    if isinstance(exc, httpx.HTTPStatusError):
+        status_code = str(exc.response.status_code)
+        response_body = truncate_msg(exc.response.text, 3000)
+
+    pieces = [
+        f"<web_search><query>{escape(query)}</query>",
+        "<provider>serper</provider>",
+        f"<request_body>{escape(json.dumps(request_body, ensure_ascii=False))}</request_body>",
+    ]
+    if status_code:
+        pieces.append(f"<status_code>{escape(status_code)}</status_code>")
+    if response_body:
+        pieces.append(f"<response_body>{escape(response_body)}</response_body>")
+    pieces.extend(
+        [
+            f"<error>{escape(truncate_msg(str(exc), 2000))}</error>",
+            "<advice>Serper Search API rejected or failed the request. "
+            "Use a known free direct URL with web_fetch, or switch to another accessible source. "
+            "The API key is intentionally omitted from diagnostics.</advice></web_search>",
+        ]
+    )
+    return "".join(pieces)
+
+def _get_matrix_brave_search_tool(brave_api_key: str, client: Any) -> Any:
+    from stirrup.core.models import Tool, ToolResult
+    from stirrup.tools.web import MAX_LENGTH_WEB_SEARCH_RESULTS, WebSearchMetadata, WebSearchParams
+    from stirrup.utils.text import truncate_msg
+
+    async def executor(params: Any) -> Any:
+        query = str(getattr(params, "query", "") or "").strip()
+        request_params = {"q": query, "count": 5}
+        try:
+            response = await client.get(
+                "https://api.search.brave.com/res/v1/web/search",
+                headers={
+                    "X-Subscription-Token": brave_api_key,
+                    "Accept": "application/json",
+                },
+                params=request_params,
+            )
+            response.raise_for_status()
+            data = response.json()
+        except Exception as exc:
+            return ToolResult(
+                content=_format_brave_search_error(exc, query=query, request_params=request_params),
+                success=False,
+                metadata=WebSearchMetadata(pages_returned=0, retry_idle_for=0.0),
+            )
+
+        web_results = data.get("web", {}) if isinstance(data, dict) else {}
+        results = web_results.get("results", []) if isinstance(web_results, dict) else []
+        results_xml = (
+            "<results>\n"
+            + "\n".join(
+                (
+                    "<result>"
+                    f"\n<title>{escape(str(result.get('title', '') or ''))}</title>"
+                    f"\n<url>{escape(str(result.get('url', '') or ''))}</url>"
+                    f"\n<description>{escape(str(result.get('description', '') or ''))}</description>"
+                    "\n</result>"
+                )
+                for result in results
+                if isinstance(result, dict)
+            )
+            + "\n</results>"
+        )
+        return ToolResult(
+            content=truncate_msg(results_xml, MAX_LENGTH_WEB_SEARCH_RESULTS),
+            metadata=WebSearchMetadata(pages_returned=len(results), retry_idle_for=0.0),
+        )
+
+    return Tool(
+        name="web_search",
+        description=(
+            "Search the web using Brave Search API. Returns top 5 results with title, URL, "
+            "and description as XML. On API errors, returns diagnostic status and response body."
+        ),
+        parameters=WebSearchParams,
+        executor=executor,
+    )
+
+
+def _format_brave_search_error(exc: Exception, *, query: str, request_params: dict[str, Any]) -> str:
+    import httpx
+    from stirrup.utils.text import truncate_msg
+
+    status_code = ""
+    response_body = ""
+    if isinstance(exc, httpx.HTTPStatusError):
+        status_code = str(exc.response.status_code)
+        response_body = truncate_msg(exc.response.text, 3000)
+
+    pieces = [
+        f"<web_search><query>{escape(query)}</query>",
+        "<provider>brave</provider>",
+        f"<request_params>{escape(json.dumps(request_params, ensure_ascii=False))}</request_params>",
+    ]
+    if status_code:
+        pieces.append(f"<status_code>{escape(status_code)}</status_code>")
+    if response_body:
+        pieces.append(f"<response_body>{escape(response_body)}</response_body>")
+    pieces.extend(
+        [
+            f"<error>{escape(truncate_msg(str(exc), 2000))}</error>",
+            "<advice>Brave Search API rejected or failed the request. "
+            "Use a known free direct URL with web_fetch, or switch to another accessible source. "
+            "The API key is intentionally omitted from diagnostics.</advice></web_search>",
+        ]
+    )
+    return "".join(pieces)
+
+
+def _httpx_proxy_kwargs(http_proxy: str | None, https_proxy: str | None) -> dict[str, Any]:
+    import httpx
+
+    if http_proxy and https_proxy and http_proxy != https_proxy:
+        return {
+            "mounts": {
+                "http://": httpx.AsyncHTTPTransport(proxy=http_proxy),
+                "https://": httpx.AsyncHTTPTransport(proxy=https_proxy),
+            }
+        }
+    proxy = https_proxy or http_proxy
+    return {"proxy": proxy} if proxy else {}
 
 
 def _require_controlled_step_api(agent: Any) -> None:
@@ -290,10 +551,10 @@ def _normalize_finish_attempt(finish_attempts: Any) -> dict[str, Any] | None:
         return None
     latest = finish_attempts[-1] if isinstance(finish_attempts, list) else finish_attempts
     if isinstance(latest, dict):
-        return latest
+        return normalize_finish_payload(latest)
     if hasattr(latest, "model_dump"):
-        return latest.model_dump()
-    return {"status": "unknown", "raw": repr(latest)}
+        return normalize_finish_payload(latest.model_dump())
+    return normalize_finish_payload({"status": "unknown", "raw": repr(latest)})
 
 
 def _make_stirrup_logger_tolerant(session: Any) -> None:
@@ -593,10 +854,11 @@ def _messages_to_records(messages: list[Any], *, turn: int | None = None) -> lis
     records: list[dict[str, Any]] = []
     for index, message in enumerate(messages, start=1):
         if hasattr(message, "model_dump"):
-            record = message.model_dump()
+            record: dict[str, Any] = dict(message.model_dump())
         else:
             record = {"type": type(message).__name__, "content": _content_to_text(getattr(message, "content", ""))}
-        record.setdefault("index", index)
+        if "index" not in record:
+            record["index"] = index
         if turn is not None:
             record["turn"] = turn
         records.append(record)

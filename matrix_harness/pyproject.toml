@@ -6,6 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
   "task-semantic-guard",
   "httpx",
+  "openai>=2.8.1",
   "pyarrow",
 ]
 
@@ -14,15 +15,24 @@ stirrup = [
   "stirrup",
 ]
 grade = [
-  "openai",
-  "pypdf",
-  "openpyxl",
-  "python-docx",
-  "python-pptx",
+  "pydantic>=2.5.0",
+  "pydantic-settings>=2.1.0",
+  "tenacity>=8.2.0",
+  "aiofiles>=23.0.0",
+  "google-genai>=1.0.0",
+  "Pillow>=10.1.0",
+  "html2text>=2020.1.16",
+  "beautifulsoup4>=4.12.2",
+  "python-docx>=1.2.0",
+  "python-pptx>=1.0.0",
+  "PyPDF2>=3.0.0",
+  "pandas>=2.0.0",
+  "openpyxl>=3.1.0",
+  "playwright>=1.40.0",
+  "pdf2image>=1.16.0",
 ]
 langgraph = [
   "langgraph",
-  "openai",
 ]
 openai-agents = [
   "openai-agents",

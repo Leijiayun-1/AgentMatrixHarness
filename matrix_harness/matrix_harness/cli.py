@@ -9,10 +9,16 @@ from pathlib import Path
 from .core.files import read_ids_file
 from .core.runner import run_combo, run_sweep
 from .env import load_env_file
+from .grade.agentif import grade_agentif_combo
+from .grade.gdpval import grade_gdpval_combo
 
 
-DEFAULT_AGENTIF_DIR = Path("/Users/sgyk/Desktop/AgentHarness/AgentIF-OneDay")
-DEFAULT_GDPVAL_DIR = Path("/Users/sgyk/Desktop/AgentHarness/gdpval")
+DEFAULT_AGENTIF_DIR = Path("/home/leijiayun/Stirrup/evals/dataset/agentif_oneday")
+DEFAULT_GDPVAL_DIR = Path("/home/leijiayun/Stirrup/evals/dataset/gdpval")
+DEFAULT_MODEL = "deepseek-v4-pro"
+DEFAULT_BASE_URL = "https://api.deepseek.com"
+DEFAULT_GUARD_MODEL = "deepseek-v4-pro"
+DEFAULT_GUARD_BASE_URL = "https://api.deepseek.com"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -34,6 +40,89 @@ def build_parser() -> argparse.ArgumentParser:
     sweep_parser.add_argument("--agentifoneday-dir", default=str(DEFAULT_AGENTIF_DIR))
     sweep_parser.add_argument("--gdpval-dir", default=str(DEFAULT_GDPVAL_DIR))
 
+    grade_agentif_parser = subparsers.add_parser(
+        "grade-agentif",
+        help="Run the official AgentIF-OneDay LLM judge and aggregate scores for one combo directory.",
+    )
+    grade_agentif_parser.add_argument(
+        "--combo-dir",
+        required=True,
+        help="Combo output dir containing results.jsonl and judge_input/.",
+    )
+    grade_agentif_parser.add_argument(
+        "--official-judge-dir",
+        default=None,
+        help="Path to AgentIF-OneDay/llm_as_judge_script or a checkout containing it.",
+    )
+    grade_agentif_parser.add_argument("--judge-model", default=os.environ.get("AGENTIF_JUDGE_MODEL"))
+    grade_agentif_parser.add_argument("--max-concurrent", type=int, default=None)
+    grade_agentif_parser.add_argument("--max-retries", type=int, default=None)
+    grade_agentif_parser.add_argument("--question-ids", nargs="*", default=None)
+    grade_agentif_parser.add_argument("--question-ids-file", default=None)
+    grade_agentif_parser.add_argument("--agent-names", nargs="*", default=None)
+    grade_agentif_parser.add_argument("--raw-score-results", default=None)
+    grade_agentif_parser.add_argument("--scored-results", default=None)
+    grade_agentif_parser.add_argument("--scored-summary", default=None)
+    grade_agentif_parser.add_argument(
+        "--skip-judge",
+        action="store_true",
+        help="Do not call the official judge; aggregate an existing --raw-score-results JSONL instead.",
+    )
+    grade_agentif_parser.add_argument(
+        "--no-overwrite-raw-scores",
+        action="store_true",
+        help="Fail if the raw official judge output path already exists.",
+    )
+    grade_agentif_parser.add_argument(
+        "--overwrite-results",
+        action="store_true",
+        help="Also overwrite combo results.jsonl with score/max_score/rubric_results.",
+    )
+    grade_agentif_parser.add_argument("--verbose", action="store_true")
+
+    grade_gdpval_parser = subparsers.add_parser(
+        "grade-gdpval",
+        help="Run the self-built GDPVal rubric LLM judge and aggregate scores for one combo directory.",
+    )
+    grade_gdpval_parser.add_argument(
+        "--combo-dir",
+        required=True,
+        help="Combo output dir containing results.jsonl and judge_input/.",
+    )
+    grade_gdpval_parser.add_argument(
+        "--llm-score-dir",
+        default=None,
+        help="Path to AgentIF-OneDay/llm_as_judge_script or a checkout containing it.",
+    )
+    grade_gdpval_parser.add_argument(
+        "--judge-model",
+        default=os.environ.get("GDPVAL_JUDGE_MODEL") or os.environ.get("AGENTIF_JUDGE_MODEL"),
+    )
+    grade_gdpval_parser.add_argument("--max-concurrent", type=int, default=None)
+    grade_gdpval_parser.add_argument("--max-retries", type=int, default=None)
+    grade_gdpval_parser.add_argument("--question-ids", nargs="*", default=None)
+    grade_gdpval_parser.add_argument("--question-ids-file", default=None)
+    grade_gdpval_parser.add_argument("--agent-names", nargs="*", default=None)
+    grade_gdpval_parser.add_argument("--raw-score-results", default=None)
+    grade_gdpval_parser.add_argument("--scored-results", default=None)
+    grade_gdpval_parser.add_argument("--scored-summary", default=None)
+    grade_gdpval_parser.add_argument(
+        "--skip-judge",
+        action="store_true",
+        help="Do not call the LLM judge; aggregate an existing --raw-score-results JSONL instead.",
+    )
+    grade_gdpval_parser.add_argument(
+        "--no-overwrite-raw-scores",
+        action="store_true",
+        help="Fail if the raw GDPVal judge output path already exists.",
+    )
+    grade_gdpval_parser.add_argument(
+        "--overwrite-results",
+        action="store_true",
+        help="Also overwrite combo results.jsonl with score/max_score/rubric_results.",
+    )
+    grade_gdpval_parser.add_argument("--verbose", action="store_true")
+
     return parser
 
 
@@ -43,18 +132,74 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--task-ids-file", default=None)
     parser.add_argument("--max-tasks", type=int, default=None)
     parser.add_argument("--output-dir", default="matrix_outputs")
-    parser.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"))
-    parser.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY"))
-    parser.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL"))
+    parser.add_argument("--model", default=os.environ.get("MODEL") or os.environ.get("OPENAI_MODEL") or DEFAULT_MODEL)
+    parser.add_argument("--api-key", default=os.environ.get("API_KEY") or os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("OPENAI_API_KEY"))
+    parser.add_argument("--base-url", default=os.environ.get("BASE_URL") or os.environ.get("OPENAI_BASE_URL") or DEFAULT_BASE_URL)
     parser.add_argument("--max-turns", type=int, default=30)
     parser.add_argument("--max-output-tokens", type=int, default=None)
+    parser.add_argument("--guard-model", default=os.environ.get("GUARD_MODEL", DEFAULT_GUARD_MODEL))
+    parser.add_argument("--guard-api-key", default=os.environ.get("GUARD_API_KEY") or os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("OPENAI_API_KEY"))
+    parser.add_argument("--guard-base-url", default=os.environ.get("GUARD_BASE_URL", DEFAULT_GUARD_BASE_URL))
+    parser.add_argument("--guard-max-output-tokens", type=int, default=None)
     parser.add_argument("--docker-image", default="python:3.12-slim")
+    parser.add_argument("--http-proxy", default=os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy"))
+    parser.add_argument("--https-proxy", default=os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy"))
+    parser.add_argument("--brave-api-key", default=os.environ.get("BRAVE_API_KEY"))
+    parser.add_argument("--serper-api-key", default=os.environ.get("SERPER_API_KEY"))
     parser.add_argument("--local", action="store_true")
     parser.add_argument("--agent-name-prefix", default="Matrix")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
 
 
 async def _main_async(args: argparse.Namespace) -> None:
+    if args.command == "grade-gdpval":
+        question_ids = read_ids_file(args.question_ids_file)
+        if args.question_ids:
+            question_ids = (question_ids or []) + args.question_ids
+        summary = await grade_gdpval_combo(
+            combo_dir=Path(args.combo_dir),
+            llm_score_dir=Path(args.llm_score_dir) if args.llm_score_dir else None,
+            model=args.judge_model,
+            max_concurrent=args.max_concurrent,
+            max_retries=args.max_retries,
+            question_ids=question_ids,
+            agent_names=args.agent_names,
+            raw_score_results_path=Path(args.raw_score_results) if args.raw_score_results else None,
+            scored_results_path=Path(args.scored_results) if args.scored_results else None,
+            summary_path=Path(args.scored_summary) if args.scored_summary else None,
+            run_judge=not args.skip_judge,
+            overwrite_raw_scores=not args.no_overwrite_raw_scores,
+            overwrite_results=args.overwrite_results,
+            verbose=args.verbose,
+        )
+        print("GDPVal scored summary:")
+        print(summary)
+        return
+
+    if args.command == "grade-agentif":
+        question_ids = read_ids_file(args.question_ids_file)
+        if args.question_ids:
+            question_ids = (question_ids or []) + args.question_ids
+        summary = await grade_agentif_combo(
+            combo_dir=Path(args.combo_dir),
+            official_judge_dir=Path(args.official_judge_dir) if args.official_judge_dir else None,
+            model=args.judge_model,
+            max_concurrent=args.max_concurrent,
+            max_retries=args.max_retries,
+            question_ids=question_ids,
+            agent_names=args.agent_names,
+            raw_score_results_path=Path(args.raw_score_results) if args.raw_score_results else None,
+            scored_results_path=Path(args.scored_results) if args.scored_results else None,
+            summary_path=Path(args.scored_summary) if args.scored_summary else None,
+            run_judge=not args.skip_judge,
+            overwrite_raw_scores=not args.no_overwrite_raw_scores,
+            overwrite_results=args.overwrite_results,
+            verbose=args.verbose,
+        )
+        print("AgentIF scored summary:")
+        print(summary)
+        return
+
     task_ids = read_ids_file(args.task_ids_file)
     if args.task_ids:
         task_ids = (task_ids or []) + args.task_ids
@@ -72,7 +217,15 @@ async def _main_async(args: argparse.Namespace) -> None:
         docker_image=args.docker_image,
         max_turns=args.max_turns,
         max_output_tokens=args.max_output_tokens,
+        guard_model=args.guard_model,
+        guard_api_key=args.guard_api_key,
+        guard_base_url=args.guard_base_url,
+        guard_max_output_tokens=args.guard_max_output_tokens,
         agent_name_prefix=args.agent_name_prefix,
+        http_proxy=args.http_proxy,
+        https_proxy=args.https_proxy,
+        brave_api_key=args.brave_api_key,
+        serper_api_key=args.serper_api_key,
     )
 
     if args.command == "run":
@@ -98,7 +251,7 @@ async def _main_async(args: argparse.Namespace) -> None:
         )
         return
 
-    raise ValueError("Choose a subcommand: run or sweep.")
+    raise ValueError("Choose a subcommand: run, sweep, grade-agentif, or grade-gdpval.")
 
 
 def _dataset_dir_for_run(dataset: str, value: str | None) -> Path:
@@ -120,7 +273,7 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     logging.basicConfig(
-        level=getattr(logging, args.log_level),
+        level=getattr(logging, getattr(args, "log_level", "INFO")),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     asyncio.run(_main_async(args))

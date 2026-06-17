@@ -49,6 +49,10 @@ def store_from_json(payload: str) -> SemanticStateStore:
     store.mutation_log = [_mutation_from_dict(item) for item in data.get("mutation_log", [])]
     store.rule_retry_counter = dict(data.get("rule_retry_counter", {}))
     store.unresolvable_rules = set(data.get("unresolvable_rules", []))
+    store.repair_request_count = int(data.get("repair_request_count", len(data.get("pending_repairs", []))))
+    store.rollback_event_count = int(data.get("rollback_event_count", 0))
+    store.rollback_failed_count = int(data.get("rollback_failed_count", 0))
+    store.circuit_breaker_count = int(data.get("circuit_breaker_count", len(store.unresolvable_rules)))
     store.pending_notices = list(data.get("pending_notices", []))
     store.pending_repairs = [_repair_from_dict(item) for item in data.get("pending_repairs", [])]
     return store

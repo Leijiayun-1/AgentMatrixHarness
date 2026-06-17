@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from matrix_harness.core.contracts import DatasetLoadConfig, RunResult, TaskPackage
+from matrix_harness.core.prompting import EXECUTION_WORKSPACE_PATH_REQUIREMENTS, WEB_ACCESS_REQUIREMENTS
 
 
 class AgentIFOneDayAdapter:
@@ -30,6 +31,7 @@ class AgentIFOneDayAdapter:
                 question_id = str(raw.get("question_id", ""))
                 if wanted and question_id not in wanted:
                     continue
+                raw["_local_dataset_dir"] = str(config.dataset_dir)
                 attachment_filenames = [str(item) for item in raw.get("attachment_filenames", [])]
                 attachment_paths = _resolve_question_attachments(config.dataset_dir, attachment_filenames)
                 task = TaskPackage(
@@ -37,15 +39,10 @@ class AgentIFOneDayAdapter:
                     dataset=self.name,
                     prompt=_build_prompt(raw, attachment_filenames),
                     input_files=attachment_paths,
-                    expected_output_stems=_expected_stems(raw),
                     metadata={
                         "question_id": question_id,
                         "title": str(raw.get("title", "")),
-                        "dataset_dir": str(config.dataset_dir),
                         "attachment_filenames": attachment_filenames,
-                        "reference_answer_attachment_filenames": [
-                            str(item) for item in raw.get("reference_answer_attachment_filenames", [])
-                        ],
                     },
                     raw=dict(raw),
                 )
@@ -69,7 +66,7 @@ class AgentIFOneDayAdapter:
         _export_questions_jsonl(tasks, judge_dir / "questions.jsonl")
         _export_answers_jsonl(results, judge_dir / "answers.jsonl")
         _prepare_judge_attachments(
-            dataset_dir=Path(tasks[0].metadata.get("dataset_dir", "")) if tasks else Path(),
+            dataset_dir=Path(str(tasks[0].raw.get("_local_dataset_dir", ""))) if tasks else Path(),
             judge_dir=judge_dir,
             tasks=tasks,
             results=results,
@@ -78,10 +75,6 @@ class AgentIFOneDayAdapter:
 
 
 def _build_prompt(raw: dict[str, Any], attachment_filenames: list[str]) -> str:
-    criteria_lines = "\n".join(
-        f"- ({item.get('score', 0)}) {item.get('content', '')}"
-        for item in raw.get("score_criteria", [])
-    ) or "- none"
     attachment_lines = "\n".join(f"- {name}" for name in attachment_filenames) or "- none"
     return (
         f"Question ID: {raw.get('question_id', '')}\n"
@@ -89,19 +82,11 @@ def _build_prompt(raw: dict[str, Any], attachment_filenames: list[str]) -> str:
         f"{raw.get('description', '')}\n\n"
         "Available input attachments:\n"
         f"{attachment_lines}\n\n"
-        "Scoring criteria for awareness. Satisfy positive criteria and avoid negative criteria:\n"
-        f"{criteria_lines}\n\n"
         "When finished, call the finish tool with every created or modified deliverable file. "
-        "Use the exact filenames requested by the task whenever specified."
+        "Use the exact filenames requested by the task whenever specified.\n\n"
+        f"{EXECUTION_WORKSPACE_PATH_REQUIREMENTS}\n\n{WEB_ACCESS_REQUIREMENTS}"
     )
 
-
-def _expected_stems(raw: dict[str, Any]) -> set[str]:
-    stems: set[str] = set()
-    for filename in raw.get("reference_answer_attachment_filenames", []) or []:
-        if isinstance(filename, str):
-            stems.add(Path(filename).stem.lower())
-    return stems
 
 
 def _resolve_question_attachments(dataset_dir: Path, filenames: list[str]) -> list[Path]:
@@ -157,7 +142,7 @@ def _prepare_judge_attachments(
     run_root: Path,
 ) -> None:
     if not dataset_dir.exists():
-        dataset_dir = Path("/Users/sgyk/Desktop/AgentHarness/AgentIF-OneDay")
+        dataset_dir = Path("/home/leijiayun/Stirrup/evals/dataset/agentif_oneday")
     attachments_dir = judge_dir / "Attachments"
     questions_dest = attachments_dir / "Questions"
     reference_dest = attachments_dir / "Reference_answer"

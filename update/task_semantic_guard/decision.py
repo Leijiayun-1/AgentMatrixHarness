@@ -57,11 +57,13 @@ class DecisionEngine:
                 rollback_turn = finding.rollback_turn if finding.rollback_turn is not None else turn_index
                 restored = store.restore_snapshot(rollback_turn)
                 if restored:
+                    store.record_rollback_event()
                     store.pending_notices.append(
                         f'<state_rollback rule_id="{self._escape_attr(finding.rule_id)}" '
                         f'rollback_turn="{rollback_turn}" reason="{self._escape_attr(finding.why_it_is_wrong)}"/>'
                     )
                 else:
+                    store.record_rollback_event(failed=True)
                     store.pending_notices.append(
                         f'<state_rollback_failed rule_id="{self._escape_attr(finding.rule_id)}" '
                         f'requested_turn="{rollback_turn}"/>'
@@ -103,6 +105,7 @@ class DecisionEngine:
             if correction_turn is None:
                 continue
             if store.restore_snapshot(correction_turn):
+                store.record_rollback_event()
                 store.pending_notices.append(
                     f'<state_rollback rule_id="{self._escape_attr(rule_id)}" '
                     f'rollback_turn="{correction_turn}" reason="{self._escape_attr(dispute.get("reason", ""))}"/>'
@@ -163,6 +166,7 @@ class DecisionEngine:
 
     def _mark_unresolvable(self, store: SemanticStateStore, finding: Finding) -> None:
         store.unresolvable_rules.add(finding.rule_id)
+        store.record_circuit_breaker_event()
         for variable_name in finding.affected_variables:
             entry = store.state_dict.get(variable_name)
             if entry is not None:

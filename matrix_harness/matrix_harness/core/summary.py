@@ -24,7 +24,6 @@ def summarize_results(results: list[RunResult]) -> dict[str, Any]:
                 if scored
                 else None
             ),
-            "avg_turns": sum(item.num_turns for item in items) / len(items) if items else 0,
             "avg_input_tokens": sum(item.token_usage.input for item in items) / len(items) if items else 0,
             "avg_output_tokens": sum(item.token_usage.output for item in items) / len(items) if items else 0,
             "avg_output_files": sum(len(item.output_files) for item in items) / len(items) if items else 0,
@@ -48,9 +47,5 @@ def compare_guard_delta(results: list[RunResult]) -> dict[str, Any]:
         semantic_success = sum(1 for item in semantic if item.success) / len(semantic)
         deltas[key] = {
             "semantic_minus_off_success_rate": semantic_success - off_success,
-            "semantic_minus_off_avg_turns": (
-                sum(item.num_turns for item in semantic) / len(semantic)
-                - sum(item.num_turns for item in off) / len(off)
-            ),
         }
     return deltas
